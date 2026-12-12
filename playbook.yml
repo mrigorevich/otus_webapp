@@ -1,0 +1,339 @@
+---
+- name: Laravel
+  hosts: server
+  become: yes
+  tags: laravel
+  tasks:
+    - name: create directories
+      file:
+        path: /etc/herd-lite
+        state: directory
+        mode: "0755"
+        
+    - name: set timezone
+      timezone:
+        name: Europe/Moscow
+      
+    - name: downloads
+      get_url:
+        url: "{{ item.url }}"
+        dest: "{{ item.dest }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - url: https://download.herdphp.com/herd-lite/linux/x64/8.5/php
+          dest: /usr/local/bin/php
+          mode: "0755"
+        - url: https://download.herdphp.com/herd-lite/composer
+          dest: /usr/local/bin/composer
+          mode: "0755"
+        - url: https://curl.se/ca/cacert.pem
+          dest: /etc/herd-lite/cacert.pem
+          mode: "0644"
+          
+    - name: php.ini conf
+      copy:
+        dest: /etc/herd-lite/php.ini
+        mode: "0644"
+        content: |
+          curl.cainfo=/etc/herd-lite/cacert.pem
+          openssl.cafile=/etc/herd-lite/cacert.pem
+          pcre.jit=0
+    
+    - name: set env
+      lineinfile:
+        path: /etc/environment
+        regexp: "^PHP_INI_SCAN_DIR="
+        line: 'PHP_INI_SCAN_DIR="/etc/herd-lite"'
+        create: true
+        
+    - name: install Laravel
+      shell:
+        cmd: curl -fsSL https://laravel.com/install.sh | LARAVEL_CLI_INSTALL_DIR="/usr/local/bin" LARAVEL_CLI_NO_MODIFY_PATH=1 sh
+        creates: /usr/local/bin/laravel
+      environment:
+        PHP_INI_SCAN_DIR: /etc/herd-lite
+        
+    - name: create Laravel project
+      community.general.composer:
+        command: create-project
+        arguments: laravel/laravel /var/www/laravel-lab --no-interaction
+        working_dir: /var/www
+      environment:
+        PHP_INI_SCAN_DIR: /etc/herd-lite
+        COMPOSER_ALLOW_SUPERUSER: "1"
+        
+    - name: chown www-data
+      file:
+        path: "{{ item }}"
+        owner: www-data
+        group: www-data
+        recurse: true
+      loop:
+        - /var/www/laravel-lab/storage
+        - /var/www/laravel-lab/bootstrap/cache
+        - /var/www/laravel-lab/database
+        
+    - name: unit for Laravel
+      copy:
+        dest: /etc/systemd/system/laravel-lab.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Laravel Lab Application Server
+          After=network.target
+
+          [Service]
+          User=www-data
+          Group=www-data
+          WorkingDirectory=/var/www/laravel-lab
+          Environment="PHP_INI_SCAN_DIR=/etc/herd-lite"
+          ExecStart=/usr/local/bin/php artisan serve --host=127.0.0.1 --port=8000
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart laravel-service
+      
+    - name: start Laravel service
+      systemd:
+        name: laravel-lab
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: site for Laravel
+      copy:
+        dest: /etc/nginx/sites-available/laravel-lab
+        mode: "0644"
+        content: |
+          server {
+              listen 80;
+              server_name _;
+
+              location / {
+                  proxy_pass http://127.0.0.1:8000;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+              }
+          }
+      notify: reload Nginx
+      
+    - name: enable Laravel site
+      file:
+        src: /etc/nginx/sites-available/laravel-lab
+        dest: /etc/nginx/sites-enabled/laravel-lab
+        state: link
+      notify: reload Nginx
+
+    - name: del default Nginx
+      file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: reload Nginx
+      
+  handlers:
+    - name: reload Nginx
+      service:
+        name: nginx
+        state: reloaded
+        
+    - name: restart laravel-service
+      service:
+        name: laravel-lab
+        state: restarted
+        
+- name: Flaskr
+  hosts: server
+  become: yes
+  tags: flaskr
+  tasks:
+    - name: install packages
+      apt:
+        name:
+          - git
+          - python3
+          - python3-venv
+          - python3-pip
+        state: present
+        update_cache: false
+        
+    - name: clone Flask rep
+      git:
+        repo: "https://github.com/pallets/flask.git"
+        dest: /var/www/flask-repo
+        depth: 1
+        version: main
+        
+    - name: copy Flaskr tutorial
+      copy:
+        src: /var/www/flask-repo/examples/tutorial/
+        dest: /var/www/flask-lab/
+        remote_src: true
+        owner: www-data
+        group: www-data
+        mode: preserve
+        
+    - name: install Gunicorn
+      pip:
+        name:
+          - gunicorn
+        virtualenv: /var/www/flask-lab/venv
+        virtualenv_command: python3 -m venv
+        
+    - name: install Flaskr
+      pip:
+        name: /var/www/flask-lab
+        editable: true
+        virtualenv: /var/www/flask-lab/venv
+        
+    - name: SQLite for Flaskr
+      command:
+        cmd: >
+          /var/www/flask-lab/venv/bin/flask
+          --app "flaskr:create_app({'DATABASE': '/var/www/flask-lab/instance/flaskr.sqlite'})"
+          init-db
+        creates: /var/www/flask-lab/venv/var/flaskr-instance/flaskr.sqlite
+        
+    - name: chown www-data
+      file:
+        path: /var/www/flask-lab
+        state: directory
+        owner: www-data
+        group: www-data
+        recurse: true
+        
+    - name: unit for Flaskr
+      copy:
+        dest: /etc/systemd/system/flask-lab.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Flaskr Lab Gunicorn Service
+          After=network.target
+
+          [Service]
+          User=www-data
+          Group=www-data
+          WorkingDirectory=/var/www/flask-lab
+          Environment="PATH=/var/www/flask-lab/venv/bin"
+          ExecStart=/var/www/flask-lab/venv/bin/gunicorn -w 2 -b 127.0.0.1:8001 "flaskr:create_app({'DATABASE': '/var/www/flask-lab/instance/flaskr.sqlite'})"
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart flask-lab.service
+      
+    - name: start Flaskr service
+      systemd:
+        name: flask-lab
+        enabled: true
+        state: started
+        daemon_reload: true
+        
+    - name: Nginx proxy config for Flaskr
+      copy:
+        dest: /etc/nginx/sites-available/flask-lab
+        mode: "0644"
+        content: |
+          server {
+              listen 8081;
+              server_name _;
+
+              location / {
+                  proxy_pass http://127.0.0.1:8001;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+              }
+          }
+      notify: restart Nginx
+      
+    - name: enable Flaskr site
+      file:
+        src: /etc/nginx/sites-available/flask-lab
+        dest: /etc/nginx/sites-enabled/flask-lab
+        state: link
+      notify: restart Nginx
+      
+  handlers:
+    - name: restart Nginx
+      service:
+        name: nginx
+        state: restarted
+        
+    - name: restart flask-lab.service
+      service:
+        name: flask-lab
+        state: restarted
+        
+- name: React
+  hosts: server
+  become: yes
+  tags: react
+  tasks:
+    # - name: nodesource
+      # shell:
+        # cmd: curl -fsSL 'https://deb.nodesource.com/setup_26.x' | bash -
+        # creates: /etc/apt/sources.list.d/nodesource.list
+        
+    - name: install Node.js
+      apt:
+        name:
+          - nodejs
+        state: latest
+        update_cache: true
+        
+    - name: React project
+      command:
+        cmd: /usr/bin/npx --yes create-vite@latest react-lab --template react
+        chdir: /var/www
+        stdin: "\n"
+        creates: /var/www/react-lab/package.json
+    
+    - name: install npm dependencies
+      shell:
+        cmd: npm install && npm run build
+        chdir: /var/www/react-lab
+        creates: /var/www/react-lab/dist/index.html
+        
+    - name: chown www-data
+      file:
+        path: /var/www/react-lab
+        state: directory
+        owner: www-data
+        group: www-data
+        recurse: true
+        
+    - name: Nginx site for React
+      copy:
+        dest: /etc/nginx/sites-available/react-lab
+        mode: "0644"
+        content: |
+          server {
+              listen 8082;
+              server_name _;
+              root /var/www/react-lab/dist;
+
+              index index.html;
+              charset utf-8;
+
+              location / {
+                  try_files $uri $uri/ /index.html;
+              }
+          }
+          
+    - name: enable React site
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/react-lab
+        dest: /etc/nginx/sites-enabled/react-lab
+        state: link
+      notify: restart Nginx
+      
+  handlers:
+  - name: restart Nginx
+    service:
+      name: nginx
+      state: restarted
