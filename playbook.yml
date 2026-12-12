@@ -274,10 +274,10 @@
   become: yes
   tags: react
   tasks:
-    # - name: nodesource
-      # shell:
-        # cmd: curl -fsSL 'https://deb.nodesource.com/setup_26.x' | bash -
-        # creates: /etc/apt/sources.list.d/nodesource.list
+    - name: nodesource
+      shell:
+        cmd: curl -fsSL 'https://deb.nodesource.com/setup_26.x' | bash -
+        creates: /etc/apt/sources.list.d/nodesource.list
         
     - name: install Node.js
       apt:
